@@ -1,6 +1,24 @@
-[package]
-name = "Obsidian"
-version = "0.1.0"
-edition = "2024"
+# Obsidian — Cargo workspace.
+# One crate per architectural layer.
 
-[dependencies]
+[workspace]
+resolver = "3"
+members = [
+    "crates/obsidian-core",
+    "crates/obsidian-collector",
+    "crates/obsidian-store",
+    "crates/obsidian-api",
+    "crates/obsidian",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.release]
+# Smaller, faster release binary. Thin LTO keeps build times reasonable.
+lto = "thin"
+codegen-units = 1
+strip = true

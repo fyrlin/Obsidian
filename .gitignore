@@ -1,1 +1,19 @@
+# Rust build output
 /target
+
+# Frontend
+/web/node_modules
+/web/dist
+/web/test-results
+/web/playwright-report
+*.tsbuildinfo
+
+# Private project notes (planning docs, decisions, learning notes)
+/docs/
+/CONTRIBUTING.md
+/docs/MADE_CHANGES.md
+
+# Editors and OS
+/.idea/
+.DS_Store
+*.swp

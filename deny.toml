@@ -1,0 +1,34 @@
+# cargo-deny: checks every Rust dependency for known vulnerabilities,
+# incompatible licences and untrusted sources. Runs in CI.
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# Known vulnerabilities (RustSec database) always fail the check.
+yanked = "deny"
+
+[licenses]
+# Licences compatible with distributing Obsidian under Apache-2.0.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Our own crates are never published, so they need no licence check here.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

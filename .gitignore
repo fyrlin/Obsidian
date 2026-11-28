@@ -13,6 +13,9 @@
 /CONTRIBUTING.md
 /docs/MADE_CHANGES.md
 
+# Recordings made with --record (they contain real command lines)
+/*.jsonl
+
 # Editors and OS
 /.idea/
 .DS_Store

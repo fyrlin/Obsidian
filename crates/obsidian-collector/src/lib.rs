@@ -12,6 +12,7 @@ mod bpf;
 mod clock;
 mod decode;
 pub mod procfs;
+pub mod replay;
 
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;

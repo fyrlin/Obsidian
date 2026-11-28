@@ -5,6 +5,8 @@ import type { RouteObject } from 'react-router'
 import { AppShell } from '@/components/app-shell'
 import { NotFoundPage } from '@/pages/not-found-page'
 import { PlaceholderPage } from '@/pages/placeholder-page'
+import { ProcessDetailPage } from '@/pages/process-detail-page'
+import { ProcessesPage } from '@/pages/processes-page'
 
 /** All pages of the app. */
 export const routes: RouteObject[] = [
@@ -20,15 +22,8 @@ export const routes: RouteObject[] = [
           />
         ),
       },
-      {
-        path: 'processes',
-        element: (
-          <PlaceholderPage
-            title="Processes"
-            description="A live process tree showing what started what."
-          />
-        ),
-      },
+      { path: 'processes', element: <ProcessesPage /> },
+      { path: 'processes/:id', element: <ProcessDetailPage /> },
       {
         path: 'network',
         element: (

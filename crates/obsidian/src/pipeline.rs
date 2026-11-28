@@ -1,14 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The core pipeline stage: applies events to the process table and,
-//! optionally, prints them.
+//! The core pipeline stage: applies events to the live state, and
+//! optionally records and prints them.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use obsidian_api::LiveState;
+use obsidian_collector::replay::Recorder;
 use obsidian_collector::{CollectorStats, StatsSnapshot};
-use obsidian_core::{Change, Process, ProcessTable, RawEvent, Timestamp};
+use obsidian_core::{Change, Process, ProcessTable, RawEvent, SnapshotProcess, Timestamp};
 use tokio::sync::mpsc;
+
+/// What an event source sends to the pipeline.
+#[derive(Debug)]
+pub enum Input {
+    /// One event.
+    Event(RawEvent),
+    /// Start over with these processes (a replay restarted).
+    Reset(Vec<SnapshotProcess>),
+}
+
+/// Options for [`run`].
+#[derive(Default)]
+pub struct Options {
+    /// Print every change to the terminal.
+    pub print_events: bool,
+    /// Write every event to a recording.
+    pub recorder: Option<Recorder>,
+    /// The collector's counters, for drop warnings.
+    pub stats: Option<Arc<CollectorStats>>,
+}
 
 /// Capacity of the channel from the collector to the pipeline. When it's
 /// full, new events are dropped and counted rather than slowing the
@@ -24,33 +46,46 @@ const ANCESTORS_SHOWN: usize = 4;
 /// Longest command line printed, in characters.
 const MAX_COMMAND_CHARS: usize = 160;
 
-/// Runs until the event channel closes, then returns the final table.
-pub async fn run(
-    mut table: ProcessTable,
-    mut events: mpsc::Receiver<RawEvent>,
-    print_events: bool,
-    stats: Option<Arc<CollectorStats>>,
-) -> ProcessTable {
+/// Runs until the input channel closes.
+pub async fn run(state: Arc<LiveState>, mut inputs: mpsc::Receiver<Input>, mut options: Options) {
     let mut report = tokio::time::interval(DROP_REPORT_INTERVAL);
     let mut reported = StatsSnapshot::default();
     loop {
         tokio::select! {
-            event = events.recv() => {
-                let Some(event) = event else { break };
-                if let Some(change) = table.apply(&event)
-                    && print_events
-                {
-                    println!("{}", describe(&table, change, event.time()));
-                }
-            }
+            input = inputs.recv() => match input {
+                Some(Input::Event(event)) => handle(&state, &event, &mut options),
+                Some(Input::Reset(snapshot)) => state.reset(snapshot),
+                None => break,
+            },
             _ = report.tick() => {
-                if let Some(stats) = &stats {
+                if let Some(stats) = &options.stats {
                     reported = report_drops(stats.snapshot(), reported);
                 }
             }
         }
     }
-    table
+    if let Some(recorder) = options.recorder.take()
+        && let Err(err) = recorder.finish()
+    {
+        tracing::error!("couldn't finish the recording: {err}");
+    }
+}
+
+fn handle(state: &LiveState, event: &RawEvent, options: &mut Options) {
+    if let Some(recorder) = &mut options.recorder
+        && let Err(err) = recorder.write(event)
+    {
+        tracing::error!("couldn't write to the recording, stopping it: {err}");
+        options.recorder = None;
+    }
+    if let Some(change) = state.apply(event)
+        && options.print_events
+    {
+        println!(
+            "{}",
+            state.with_table(|table| describe(table, change, event.time()))
+        );
+    }
 }
 
 /// Logs a warning if more events were dropped since the last report.
@@ -263,17 +298,44 @@ mod tests {
         );
     }
 
+    fn live_state() -> Arc<LiveState> {
+        Arc::new(LiveState::new(
+            shell_table(),
+            obsidian_api::UserNames::default(),
+            obsidian_api::SourceInfo::unavailable("test"),
+        ))
+    }
+
     #[tokio::test]
     async fn pipeline_applies_events_until_the_channel_closes() {
+        let state = live_state();
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         for event in events() {
-            tx.send(event).await.unwrap();
+            tx.send(Input::Event(event)).await.unwrap();
         }
         drop(tx);
-        let table = run(shell_table(), rx, false, None).await;
-        let ls = table.iter().find(|p| p.pid == 30).unwrap();
-        assert_eq!(ls.comm, "ls".into());
-        assert!(!ls.is_alive());
+        run(Arc::clone(&state), rx, Options::default()).await;
+        state.with_table(|table| {
+            let ls = table.iter().find(|p| p.pid == 30).unwrap();
+            assert_eq!(ls.comm, "ls".into());
+            assert!(!ls.is_alive());
+        });
+    }
+
+    #[tokio::test]
+    async fn reset_replaces_all_processes() {
+        let state = live_state();
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        tx.send(Input::Reset(vec![snapshot(1, 0, "init")]))
+            .await
+            .unwrap();
+        drop(tx);
+        run(Arc::clone(&state), rx, Options::default()).await;
+        assert_eq!(state.live_count(), 1);
+        assert_eq!(
+            state.with_table(|t| t.get_live(1).unwrap().comm.clone()),
+            "init".into()
+        );
     }
 
     #[test]

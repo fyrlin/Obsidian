@@ -96,8 +96,10 @@ jobs:
       - run: scripts/build.sh
       - name: Smoke test the binary
         run: |
-          ./target/release/obsidian run --port 7878 &
+          ./target/release/obsidian run --port 7878 --replay fixtures/demo.jsonl --speed 10x &
           sleep 2
           curl --fail --silent http://127.0.0.1:7878/api/health
           curl --fail --silent --output /dev/null http://127.0.0.1:7878/
+          curl --fail --silent http://127.0.0.1:7878/api/status | grep '"mode":"replay"'
+          curl --fail --silent http://127.0.0.1:7878/api/processes | grep '"name":"php-fpm"'
           kill %1

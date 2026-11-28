@@ -6,6 +6,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::bytes::ByteString;
 use crate::event::{ExecEvent, ExitEvent, ExitStatus, ForkEvent, Pid, RawEvent, Timestamp};
 
@@ -89,7 +91,8 @@ impl Process {
 }
 
 /// A process found by scanning `/proc` at startup.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SnapshotProcess {
     /// The process ID.
     pub pid: Pid,
@@ -133,6 +136,16 @@ impl Change {
     }
 }
 
+/// Changes an event caused besides the one it reports: records removed to
+/// make room, and processes found to have exited without an exit event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideEffects {
+    /// Records whose state changed.
+    pub updated: Vec<ProcessId>,
+    /// Records that were removed from the table.
+    pub removed: Vec<ProcessId>,
+}
+
 /// All known processes, linked into a tree.
 ///
 /// Exited processes stay in the table for a while, so the tree can still show
@@ -147,6 +160,7 @@ pub struct ProcessTable {
     exited: VecDeque<ProcessId>,
     max_exited: usize,
     next_id: u64,
+    side_effects: SideEffects,
 }
 
 impl Default for ProcessTable {
@@ -165,6 +179,7 @@ impl ProcessTable {
             exited: VecDeque::new(),
             max_exited: max_exited.max(1),
             next_id: 1,
+            side_effects: SideEffects::default(),
         }
     }
 
@@ -253,6 +268,12 @@ impl ProcessTable {
         }
     }
 
+    /// Takes the side effects collected since the last call. Anyone mirroring
+    /// the table (like the browser) needs these to stay in sync.
+    pub fn take_side_effects(&mut self) -> SideEffects {
+        std::mem::take(&mut self.side_effects)
+    }
+
     /// Applies one event and reports what changed, if anything.
     pub fn apply(&mut self, event: &RawEvent) -> Option<Change> {
         match event {
@@ -282,6 +303,7 @@ impl ProcessTable {
                     status: None,
                 },
             );
+            self.side_effects.updated.push(existing);
         }
 
         let parent = self.live.get(&e.ppid).copied();
@@ -433,6 +455,7 @@ impl ProcessTable {
             let Some(process) = self.records.remove(&id) else {
                 return;
             };
+            self.side_effects.removed.push(id);
             let Some(parent_id) = process.parent else {
                 return;
             };
@@ -659,6 +682,26 @@ mod tests {
         assert_eq!(kept, [13, 14]);
         // Evicted children are unlinked from their parent.
         assert_eq!(table.get_live(1).unwrap().children().count(), 2);
+    }
+
+    #[test]
+    fn side_effects_report_evictions_and_missed_exits() {
+        let mut table = ProcessTable::new(1);
+        table.load_snapshot([snapshot(1, 0, "systemd", 0)]);
+        let Some(Change::Started(a)) = table.apply(&fork(1, 10, 1)) else {
+            panic!()
+        };
+        table.apply(&exit(2, 10, 1, 0));
+        let Some(Change::Started(b)) = table.apply(&fork(3, 11, 1)) else {
+            panic!()
+        };
+        assert_eq!(table.take_side_effects(), SideEffects::default());
+        // PID 11 reused: b's exit was missed, and that pushes a out of the window.
+        table.apply(&fork(90_000, 11, 1));
+        let effects = table.take_side_effects();
+        assert_eq!(effects.updated, [b]);
+        assert_eq!(effects.removed, [a]);
+        assert_eq!(table.take_side_effects(), SideEffects::default());
     }
 
     #[test]

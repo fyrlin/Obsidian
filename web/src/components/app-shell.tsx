@@ -15,7 +15,8 @@ import {
 } from 'lucide-react'
 import { NavLink, Outlet } from 'react-router'
 
-import { StatusIndicator } from '@/components/status-indicator'
+import { ConnectionBanner } from '@/components/connection-banner'
+import { RecordingIndicator } from '@/components/recording-indicator'
 import { cn } from '@/lib/utils'
 
 interface NavItem {
@@ -74,8 +75,9 @@ export function AppShell() {
             />
           </div>
           <div className="flex-1" />
-          <StatusIndicator />
+          <RecordingIndicator />
         </header>
+        <ConnectionBanner />
         <main className="flex flex-1 flex-col gap-5 p-4 md:p-6">
           <Outlet />
         </main>

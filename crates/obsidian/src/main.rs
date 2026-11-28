@@ -7,11 +7,16 @@
 mod pipeline;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use obsidian_api::{Dropped, LiveState, ProbeInfo, SourceInfo, SourceMode, UserNames};
+use obsidian_collector::replay::{Recorder, Recording, Replay, ReplayItem, Speed};
 use obsidian_collector::{BootClock, Collector, procfs};
 use obsidian_core::ProcessTable;
+use pipeline::Input;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing_subscriber::EnvFilter;
@@ -33,16 +38,36 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run Obsidian in the foreground (development and quick trials).
-    Run {
-        /// Port for the web interface. It is only ever reachable from this
-        /// machine: Obsidian listens on loopback addresses only.
-        #[arg(long, default_value_t = DEFAULT_PORT)]
-        port: u16,
+    Run(RunArgs),
+}
 
-        /// Print every process start and exit to the terminal.
-        #[arg(long)]
-        print_events: bool,
-    },
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Port for the web interface. It is only ever reachable from this
+    /// machine: Obsidian listens on loopback addresses only.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    port: u16,
+
+    /// Print every process start and exit to the terminal.
+    #[arg(long)]
+    print_events: bool,
+
+    /// Save all events to a recording file, for replaying later.
+    #[arg(long, value_name = "FILE", conflicts_with = "replay")]
+    record: Option<PathBuf>,
+
+    /// Play back a recording instead of watching this machine. Needs no
+    /// root.
+    #[arg(long, value_name = "FILE")]
+    replay: Option<PathBuf>,
+
+    /// Playback speed: 1x, 10x, 0.5x or max.
+    #[arg(long, default_value = "1x", requires = "replay")]
+    speed: Speed,
+
+    /// Start the recording over when it ends.
+    #[arg(long = "loop", requires = "replay")]
+    looping: bool,
 }
 
 #[tokio::main]
@@ -54,27 +79,74 @@ async fn main() -> Result<()> {
         .init();
 
     match Cli::parse().command {
-        Command::Run { port, print_events } => run(port, print_events).await,
+        Command::Run(args) => run(args).await,
     }
 }
 
-async fn run(port: u16, print_events: bool) -> Result<()> {
-    let listeners = bind_loopback(port).await?;
+/// A running event source. Dropping it stops it.
+enum Source {
+    Probes(Collector),
+    Replay(Replay),
+    None,
+}
 
-    // Probes go in before /proc is scanned, so a process that starts during
-    // the scan is still caught. Events wait in the channel meanwhile.
-    let (events_tx, events_rx) = mpsc::channel(pipeline::EVENT_CHANNEL_CAPACITY);
-    let collector = start_collector(events_tx);
+async fn run(args: RunArgs) -> Result<()> {
+    let listeners = bind_loopback(args.port).await?;
+    let (inputs_tx, inputs_rx) = mpsc::channel(pipeline::EVENT_CHANNEL_CAPACITY);
+    let mut users = UserNames::load();
 
-    let snapshot = tokio::task::spawn_blocking(|| procfs::scan(&BootClock::new()))
-        .await
-        .context("scanning /proc failed")?;
-    let mut table = ProcessTable::default();
-    table.load_snapshot(snapshot);
-    tracing::info!("found {} running processes", table.live_count());
+    let mut options = pipeline::Options {
+        print_events: args.print_events,
+        ..Default::default()
+    };
+    let (source, table, info) = match &args.replay {
+        Some(path) => {
+            let recording = Recording::open(path)?;
+            if !recording.users.is_empty() {
+                users = recording.users.clone().into_iter().collect();
+            }
+            let (replay, info) =
+                start_replay(path, recording, args.speed, args.looping, inputs_tx)?;
+            (Source::Replay(replay), ProcessTable::default(), info)
+        }
+        None => {
+            // Probes go in before /proc is scanned, so a process that starts
+            // during the scan is still caught. Its events wait in the channel.
+            let collector =
+                Collector::start(move |event| inputs_tx.try_send(Input::Event(event)).is_ok());
+            let snapshot = tokio::task::spawn_blocking(|| procfs::scan(&BootClock::new()))
+                .await
+                .context("scanning /proc failed")?;
+            if let Some(path) = &args.record {
+                options.recorder = Some(Recorder::create(path, &snapshot, users.to_map())?);
+                tracing::info!("recording events to {}", path.display());
+            }
+            let mut table = ProcessTable::default();
+            table.load_snapshot(snapshot);
+            tracing::info!("found {} running processes", table.live_count());
 
-    let stats = collector.as_ref().map(|c| c.stats().clone());
-    let pipeline = tokio::spawn(pipeline::run(table, events_rx, print_events, stats));
+            match collector {
+                Ok(collector) => {
+                    options.stats = Some(Arc::clone(collector.stats()));
+                    let info = probe_info(&collector);
+                    (Source::Probes(collector), table, info)
+                }
+                Err(err) => {
+                    tracing::warn!("{err:#}");
+                    tracing::warn!("continuing without live events");
+                    let reason = format!("{err:#}")
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    (Source::None, table, SourceInfo::unavailable(reason))
+                }
+            }
+        }
+    };
+
+    let live = Arc::new(LiveState::new(table, users, info));
+    let pipeline = tokio::spawn(pipeline::run(Arc::clone(&live), inputs_rx, options));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     tokio::spawn(async move {
@@ -82,40 +154,83 @@ async fn run(port: u16, print_events: bool) -> Result<()> {
         let _ = shutdown_tx.send(());
     });
 
-    tracing::info!("Obsidian is running at http://localhost:{port}");
-    let served = obsidian_api::serve(listeners, shutdown_rx)
+    tracing::info!("Obsidian is running at http://localhost:{}", args.port);
+    let served = obsidian_api::serve(listeners, live, shutdown_rx)
         .await
         .context("web server failed");
 
-    // Stopping the collector closes the event channel, which ends the pipeline.
-    if let Some(collector) = collector {
-        tokio::task::spawn_blocking(|| collector.stop()).await?;
-    }
+    // Stopping the source closes the input channel, which ends the pipeline.
+    tokio::task::spawn_blocking(move || match source {
+        Source::Probes(collector) => collector.stop(),
+        Source::Replay(replay) => replay.stop(),
+        Source::None => {}
+    })
+    .await?;
     pipeline.await?;
     served
 }
 
-/// Starts the eBPF collector. Without it the web interface still works, it
-/// just has no live events, so a failure is logged rather than fatal.
-fn start_collector(events: mpsc::Sender<obsidian_core::RawEvent>) -> Option<Collector> {
-    match Collector::start(move |event| events.try_send(event).is_ok()) {
-        Ok(collector) => {
-            for probe in collector.probes() {
-                match &probe.error {
-                    None => tracing::debug!("probe {} attached", probe.name),
-                    Some(err) => {
-                        tracing::warn!("probe {} could not be attached: {err}", probe.name)
-                    }
-                }
+fn start_replay(
+    path: &std::path::Path,
+    recording: Recording,
+    speed: Speed,
+    looping: bool,
+    inputs: mpsc::Sender<Input>,
+) -> Result<(Replay, SourceInfo)> {
+    tracing::info!(
+        "replaying {} ({} events over {:.0?}, speed {speed:?}{})",
+        path.display(),
+        recording.events.len(),
+        recording.duration(),
+        if looping { ", looping" } else { "" },
+    );
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let replay = Replay::start(recording, speed, looping, move |item| {
+        let input = match item {
+            ReplayItem::Restart(snapshot) => Input::Reset(snapshot),
+            ReplayItem::Event(event) => Input::Event(event),
+        };
+        // Waits if the pipeline is busy: a recording has no reason to drop events.
+        inputs.blocking_send(input).is_ok()
+    })?;
+    let info = SourceInfo {
+        mode: SourceMode::Replay,
+        detail: name,
+        probes: Vec::new(),
+        dropped: None,
+    };
+    Ok((replay, info))
+}
+
+/// Logs and describes which probes are attached.
+fn probe_info(collector: &Collector) -> SourceInfo {
+    let probes = collector
+        .probes()
+        .iter()
+        .map(|probe| {
+            match &probe.error {
+                None => tracing::debug!("probe {} attached", probe.name),
+                Some(err) => tracing::warn!("probe {} could not be attached: {err}", probe.name),
             }
-            tracing::info!("watching process activity");
-            Some(collector)
-        }
-        Err(err) => {
-            tracing::warn!("{err:#}");
-            tracing::warn!("continuing without live events");
-            None
-        }
+            ProbeInfo {
+                name: probe.name.to_owned(),
+                error: probe.error.clone(),
+            }
+        })
+        .collect();
+    tracing::info!("watching process activity");
+    let stats = Arc::clone(collector.stats());
+    SourceInfo {
+        mode: SourceMode::Live,
+        detail: None,
+        probes,
+        dropped: Some(Arc::new(move || {
+            let s = stats.snapshot();
+            Dropped {
+                kernel: s.kernel_dropped,
+                pipeline: s.channel_dropped,
+            }
+        })),
     }
 }
 

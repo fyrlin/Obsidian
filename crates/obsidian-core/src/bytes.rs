@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// Bytes that are usually text but aren't guaranteed to be valid UTF-8.
 ///
 /// Linux file names, process names and arguments are arbitrary bytes, so they
@@ -67,6 +69,41 @@ impl fmt::Debug for ByteString {
     }
 }
 
+/// Serialized as a plain string when the bytes are valid UTF-8 (almost
+/// always), otherwise as `{"bytes": [..]}`, so nothing is lost.
+impl Serialize for ByteString {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(&self.0) {
+            Ok(text) => serializer.serialize_str(text),
+            Err(_) => Raw {
+                bytes: self.0.clone(),
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Repr::deserialize(deserializer)? {
+            Repr::Text(text) => Ok(Self(text.into_bytes())),
+            Repr::Raw(raw) => Ok(Self(raw.bytes)),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Raw {
+    bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Repr {
+    Text(String),
+    Raw(Raw),
+}
+
 /// Splits a NUL-separated argument buffer (as in `/proc/<pid>/cmdline`) into
 /// arguments. A trailing NUL doesn't produce an empty last argument.
 pub fn split_args(buf: &[u8]) -> Vec<ByteString> {
@@ -97,6 +134,19 @@ mod tests {
     fn display_replaces_invalid_utf8() {
         let s = ByteString::new(b"caf\xe9".to_vec());
         assert_eq!(s.to_string(), "caf\u{FFFD}");
+    }
+
+    #[test]
+    fn serializes_text_as_string_and_other_bytes_as_array() {
+        let text = ByteString::from("ls");
+        assert_eq!(serde_json::to_string(&text).unwrap(), r#""ls""#);
+        let binary = ByteString::new(vec![0xff, b'a']);
+        let json = serde_json::to_string(&binary).unwrap();
+        assert_eq!(json, r#"{"bytes":[255,97]}"#);
+        for value in [text, binary] {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<ByteString>(&json).unwrap(), value);
+        }
     }
 
     #[test]

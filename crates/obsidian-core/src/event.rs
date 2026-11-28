@@ -5,13 +5,18 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::bytes::ByteString;
 
 /// A Linux process ID.
 pub type Pid = u32;
 
 /// A point in time, in nanoseconds since the Unix epoch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
 pub struct Timestamp(pub u64);
 
 impl Timestamp {
@@ -47,7 +52,8 @@ impl From<SystemTime> for Timestamp {
 }
 
 /// How a process ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExitStatus {
     /// It exited normally with this exit code.
     Code(i32),
@@ -77,7 +83,7 @@ impl fmt::Display for ExitStatus {
 }
 
 /// A new process was created (fork/clone). Threads are not reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkEvent {
     /// When it happened.
     pub time: Timestamp,
@@ -94,7 +100,7 @@ pub struct ForkEvent {
 }
 
 /// A process started running a new program (execve).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecEvent {
     /// When it happened.
     pub time: Timestamp,
@@ -119,7 +125,7 @@ pub struct ExecEvent {
 }
 
 /// A process exited.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitEvent {
     /// When it happened.
     pub time: Timestamp,
@@ -136,7 +142,8 @@ pub struct ExitEvent {
 }
 
 /// An event from an event source (the kernel probes or a recording).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum RawEvent {
     /// A new process was created.
     Fork(ForkEvent),

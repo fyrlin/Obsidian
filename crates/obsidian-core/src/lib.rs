@@ -15,4 +15,4 @@ pub mod process;
 
 pub use bytes::ByteString;
 pub use event::{ExecEvent, ExitEvent, ExitStatus, ForkEvent, Pid, RawEvent, Timestamp};
-pub use process::{Change, Process, ProcessId, ProcessTable, SnapshotProcess};
+pub use process::{Change, Exit, Process, ProcessId, ProcessTable, SideEffects, SnapshotProcess};

@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen } from '@testing-library/react'
-import { createMemoryRouter, RouterProvider } from 'react-router'
+import { act, cleanup, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { routes } from '@/routes'
+import type { Status } from '@/lib/api'
+import { fakeLive } from '@/test/live'
+import { renderApp } from '@/test/render'
 
-function renderAt(path: string) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const router = createMemoryRouter(routes, { initialEntries: [path] })
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  )
+const status = (mode: Status['mode'], detail: string | null = null): Status => ({
+  version: '1.2.3',
+  mode,
+  detail,
+  probes: [],
+  eventsTotal: 0,
+  running: 0,
+  dropped: null,
+})
+
+function stubStatus(body: Status) {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body))))
 }
 
 afterEach(() => {
@@ -24,29 +28,42 @@ afterEach(() => {
 
 describe('AppShell', () => {
   it('marks the current page in the sidebar', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
-    renderAt('/processes')
+    stubStatus(status('live'))
+    renderApp('/network', fakeLive().store)
 
     const current = await screen.findByRole('link', { current: 'page' })
-    expect(current.textContent).toContain('Processes')
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Processes')
+    expect(current.textContent).toContain('Network')
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Network')
   })
 
-  it('shows when the backend is unreachable', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
-    renderAt('/')
+  it('shows Recording with the event rate once connected', async () => {
+    stubStatus(status('live'))
+    const live = fakeLive()
+    renderApp('/', live.store)
+    expect(screen.getByText('Connecting…')).toBeDefined()
 
-    expect(await screen.findByText('Backend offline')).toBeDefined()
+    await act(async () => live.socket().send({ type: 'hello', seq: 0 }))
+    expect(await screen.findByText('Recording')).toBeDefined()
   })
 
-  it('shows the backend version when connected', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(new Response(JSON.stringify({ status: 'ok', version: '1.2.3' }))),
-    )
-    renderAt('/')
+  it('shows Replay when playing back a recording', async () => {
+    stubStatus(status('replay', 'demo.jsonl'))
+    const live = fakeLive()
+    renderApp('/', live.store)
+    await act(async () => live.socket().send({ type: 'hello', seq: 0 }))
+    expect(await screen.findByText('Replay')).toBeDefined()
+  })
 
-    expect(await screen.findByText('Connected')).toBeDefined()
-    expect(screen.getByText('v1.2.3')).toBeDefined()
+  it('shows a banner when the connection is lost', async () => {
+    stubStatus(status('live'))
+    const live = fakeLive()
+    renderApp('/', live.store)
+    await act(async () => live.socket().send({ type: 'hello', seq: 0 }))
+    await screen.findByText('Recording')
+
+    await act(async () => live.socket().close())
+    expect(screen.getByText('Backend offline')).toBeDefined()
+    expect(screen.getByRole('status').textContent).toContain('Reconnecting')
+    live.store.stop()
   })
 })

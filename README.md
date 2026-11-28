@@ -40,13 +40,27 @@ Then open http://localhost:7878.
 Loading the eBPF probes needs root. Without it, Obsidian still serves the
 web interface, but shows no live activity.
 
+### Recording and replay
+
+```sh
+sudo ./target/release/obsidian run --record activity.jsonl   # save everything to a file
+./target/release/obsidian run --replay activity.jsonl         # play it back, no root needed
+./target/release/obsidian run --replay fixtures/demo.jsonl --loop --speed 2x
+```
+
+`fixtures/demo.jsonl` is a short made-up scenario: a web server's PHP worker
+gets exploited and starts a reverse shell, while normal desktop activity goes on.
+
+Recordings contain command lines, which can include secrets. Check them before
+sharing.
+
 ## Development
 
 Run the backend and the frontend dev server side by side:
 
 ```sh
-cargo run -p obsidian -- run        # backend on :7878
-cd web && npm install && npm run dev  # frontend on :5173, with hot reload
+cargo run -p obsidian -- run --replay fixtures/demo.jsonl --loop   # backend on :7878, no root needed
+cd web && npm install && npm run dev                                  # frontend on :5173, with hot reload
 ```
 
 Open http://localhost:5173.

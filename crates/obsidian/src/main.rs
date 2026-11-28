@@ -4,11 +4,16 @@
 
 #![forbid(unsafe_code)]
 
+mod pipeline;
+
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tokio::{net::TcpListener, sync::watch};
+use obsidian_collector::{BootClock, Collector, procfs};
+use obsidian_core::ProcessTable;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
 use tracing_subscriber::EnvFilter;
 
 /// Default port for the web interface.
@@ -33,6 +38,10 @@ enum Command {
         /// machine: Obsidian listens on loopback addresses only.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
+
+        /// Print every process start and exit to the terminal.
+        #[arg(long)]
+        print_events: bool,
     },
 }
 
@@ -45,13 +54,27 @@ async fn main() -> Result<()> {
         .init();
 
     match Cli::parse().command {
-        Command::Run { port } => run(port).await,
+        Command::Run { port, print_events } => run(port, print_events).await,
     }
 }
 
-async fn run(port: u16) -> Result<()> {
+async fn run(port: u16, print_events: bool) -> Result<()> {
     let listeners = bind_loopback(port).await?;
-    tracing::info!("Obsidian is running at http://localhost:{port}");
+
+    // Probes go in before /proc is scanned, so a process that starts during
+    // the scan is still caught. Events wait in the channel meanwhile.
+    let (events_tx, events_rx) = mpsc::channel(pipeline::EVENT_CHANNEL_CAPACITY);
+    let collector = start_collector(events_tx);
+
+    let snapshot = tokio::task::spawn_blocking(|| procfs::scan(&BootClock::new()))
+        .await
+        .context("scanning /proc failed")?;
+    let mut table = ProcessTable::default();
+    table.load_snapshot(snapshot);
+    tracing::info!("found {} running processes", table.live_count());
+
+    let stats = collector.as_ref().map(|c| c.stats().clone());
+    let pipeline = tokio::spawn(pipeline::run(table, events_rx, print_events, stats));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     tokio::spawn(async move {
@@ -59,9 +82,41 @@ async fn run(port: u16) -> Result<()> {
         let _ = shutdown_tx.send(());
     });
 
-    obsidian_api::serve(listeners, shutdown_rx)
+    tracing::info!("Obsidian is running at http://localhost:{port}");
+    let served = obsidian_api::serve(listeners, shutdown_rx)
         .await
-        .context("web server failed")
+        .context("web server failed");
+
+    // Stopping the collector closes the event channel, which ends the pipeline.
+    if let Some(collector) = collector {
+        tokio::task::spawn_blocking(|| collector.stop()).await?;
+    }
+    pipeline.await?;
+    served
+}
+
+/// Starts the eBPF collector. Without it the web interface still works, it
+/// just has no live events, so a failure is logged rather than fatal.
+fn start_collector(events: mpsc::Sender<obsidian_core::RawEvent>) -> Option<Collector> {
+    match Collector::start(move |event| events.try_send(event).is_ok()) {
+        Ok(collector) => {
+            for probe in collector.probes() {
+                match &probe.error {
+                    None => tracing::debug!("probe {} attached", probe.name),
+                    Some(err) => {
+                        tracing::warn!("probe {} could not be attached: {err}", probe.name)
+                    }
+                }
+            }
+            tracing::info!("watching process activity");
+            Some(collector)
+        }
+        Err(err) => {
+            tracing::warn!("{err:#}");
+            tracing::warn!("continuing without live events");
+            None
+        }
+    }
 }
 
 /// Binds the IPv4 and IPv6 loopback addresses only. IPv6 is optional

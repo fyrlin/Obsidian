@@ -1,0 +1,9 @@
+# Editor support (clangd) for the eBPF C files. The real build flags are in
+# ../../build.rs; these mirror them so the editor finds the same headers.
+CompileFlags:
+  Add:
+    - --target=bpf
+    - -D__TARGET_ARCH_x86
+    - -isystem
+    - vmlinux/x86_64
+    - -Wall

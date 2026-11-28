@@ -9,6 +9,8 @@ publish.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 obsidian-api = { version = "0.0.0", path = "../obsidian-api" }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+obsidian-collector = { version = "0.0.0", path = "../obsidian-collector" }
+obsidian-core = { version = "0.0.0", path = "../obsidian-core" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

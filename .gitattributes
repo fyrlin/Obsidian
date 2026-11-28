@@ -1,0 +1,2 @@
+# Generated kernel type definitions: hide from diffs and language statistics.
+crates/obsidian-collector/src/bpf/vmlinux/** linguist-vendored linguist-generated -diff

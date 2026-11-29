@@ -17,6 +17,9 @@ import { NavLink, Outlet } from 'react-router'
 
 import { ConnectionBanner } from '@/components/connection-banner'
 import { RecordingIndicator } from '@/components/recording-indicator'
+import { OpenReplayButton, ReplayFileBanner } from '@/components/replay-file-controls'
+import { ReplayPlayer } from '@/components/replay-player'
+import { SignInNotice } from '@/components/sign-in-notice'
 import { cn } from '@/lib/utils'
 
 interface NavItem {
@@ -75,9 +78,13 @@ export function AppShell() {
             />
           </div>
           <div className="flex-1" />
+          <OpenReplayButton />
           <RecordingIndicator />
         </header>
         <ConnectionBanner />
+        <SignInNotice />
+        <ReplayFileBanner />
+        <ReplayPlayer />
         <main className="flex flex-1 flex-col gap-5 p-4 md:p-6">
           <Outlet />
         </main>

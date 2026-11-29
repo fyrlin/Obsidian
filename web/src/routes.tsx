@@ -3,10 +3,12 @@
 import type { RouteObject } from 'react-router'
 
 import { AppShell } from '@/components/app-shell'
+import { EventsPage } from '@/pages/events-page'
 import { NotFoundPage } from '@/pages/not-found-page'
 import { PlaceholderPage } from '@/pages/placeholder-page'
 import { ProcessDetailPage } from '@/pages/process-detail-page'
 import { ProcessesPage } from '@/pages/processes-page'
+import { SettingsPage } from '@/pages/settings-page'
 
 /** All pages of the app. */
 export const routes: RouteObject[] = [
@@ -33,15 +35,7 @@ export const routes: RouteObject[] = [
           />
         ),
       },
-      {
-        path: 'events',
-        element: (
-          <PlaceholderPage
-            title="Events"
-            description="The full searchable history with a zoomable timeline."
-          />
-        ),
-      },
+      { path: 'events', element: <EventsPage /> },
       {
         path: 'alerts',
         element: (
@@ -66,15 +60,7 @@ export const routes: RouteObject[] = [
           />
         ),
       },
-      {
-        path: 'settings',
-        element: (
-          <PlaceholderPage
-            title="Settings"
-            description="Retention, watched paths, redaction, sessions and theme."
-          />
-        ),
-      },
+      { path: 'settings', element: <SettingsPage /> },
       {
         path: '*',
         element: <NotFoundPage />,

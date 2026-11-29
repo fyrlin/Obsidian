@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router'
 
 import { useLive } from '@/hooks/use-live'
-import { fetchStatus } from '@/lib/api'
+import { useStatus } from '@/hooks/use-status'
 import { formatRate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -16,13 +15,7 @@ type Tone = 'recording' | 'replay' | 'warning' | 'muted'
  */
 export function RecordingIndicator() {
   const live = useLive()
-  const status = useQuery({
-    // Refetched on every (re)connect, in case the backend restarted in another mode.
-    queryKey: ['status', live.connection],
-    queryFn: ({ signal }) => fetchStatus(signal),
-    enabled: live.connection === 'live',
-    staleTime: Infinity,
-  })
+  const status = useStatus()
 
   const rate = live.eventsPerSecond === null ? null : `${formatRate(live.eventsPerSecond)} ev/s`
   let tone: Tone

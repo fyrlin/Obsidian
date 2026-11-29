@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+mod control;
 mod pipeline;
+mod replay_control;
+mod service;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -12,17 +15,27 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use obsidian_api::{Dropped, LiveState, ProbeInfo, SourceInfo, SourceMode, UserNames};
-use obsidian_collector::replay::{Recorder, Recording, Replay, ReplayItem, Speed};
+use obsidian_api::{
+    Dropped, LiveState, ProbeInfo, ReplayControl, Services, Session, SourceInfo, SourceMode,
+    UserNames,
+};
+use obsidian_collector::replay::{Recorder, Recording, Speed, open_recording};
 use obsidian_collector::{BootClock, Collector, procfs};
 use obsidian_core::ProcessTable;
+use obsidian_core::redact::redact_snapshot;
+use obsidian_store::{Retention, Store, WriterStats, spawn_writer};
 use pipeline::Input;
+use replay_control::{FileLoader, ReplayControls};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing_subscriber::EnvFilter;
 
 /// Default port for the web interface.
 const DEFAULT_PORT: u16 = 7878;
+/// Where history is kept (ADR-0012).
+const DEFAULT_DATA_DIR: &str = "/var/lib/obsidian";
+/// How often old history is cleaned up.
+const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +50,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Install Obsidian as a service that starts at boot (needs sudo).
+    Install {
+        /// Port for the web interface (localhost only).
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Remove the service (needs sudo). Recorded data is kept unless --purge.
+    Uninstall {
+        /// Also delete all recorded data.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Print a link that signs a browser in to the service (needs sudo).
+    Login,
+    /// Show whether the service is running and what it's doing.
+    Status,
     /// Run Obsidian in the foreground (development and quick trials).
     Run(RunArgs),
 }
@@ -68,10 +97,21 @@ struct RunArgs {
     /// Start the recording over when it ends.
     #[arg(long = "loop", requires = "replay")]
     looping: bool,
+
+    /// Where to keep the history database.
+    #[arg(long, value_name = "DIR", default_value = DEFAULT_DATA_DIR)]
+    data_dir: PathBuf,
+
+    /// Hand out login links over this control socket (used by the installed
+    /// service) instead of printing one.
+    #[arg(long, value_name = "PATH")]
+    control_socket: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Everything Obsidian creates (database, recordings) is private to its owner.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -80,13 +120,57 @@ async fn main() -> Result<()> {
 
     match Cli::parse().command {
         Command::Run(args) => run(args).await,
+        Command::Install { port } => service::install(port).await,
+        Command::Uninstall { purge } => service::uninstall(purge),
+        Command::Login => {
+            let link = control::login(&control::default_socket()).await?;
+            println!("Open this link to sign in (it works once, for 5 minutes):\n\n  {link}\n");
+            Ok(())
+        }
+        Command::Status => print_status().await,
     }
+}
+
+/// `obsidian status`
+async fn print_status() -> Result<()> {
+    let status = control::status_of(&control::default_socket()).await?;
+    println!(
+        "Obsidian {} is running at http://localhost:{}",
+        status.version, status.port
+    );
+    match status.mode.as_str() {
+        "live" if status.probes_failed.is_empty() => {
+            println!(
+                "  Watching:  yes, {} probes attached",
+                status.probes_attached
+            )
+        }
+        "live" => println!(
+            "  Watching:  partly; these probes failed: {}",
+            status.probes_failed.join(", ")
+        ),
+        "replay" => println!("  Watching:  no, playing back a recording"),
+        _ => println!(
+            "  Watching:  no, the probes couldn't be loaded (see `journalctl -u obsidian`)"
+        ),
+    }
+    println!("  Processes: {} running", status.running_processes);
+    println!("  Events:    {} since start", status.events_seen);
+    match status.history {
+        Some(h) => println!(
+            "  History:   {} events, {:.1} MB",
+            h.events,
+            h.size_bytes as f64 / 1_000_000.0
+        ),
+        None => println!("  History:   not being saved"),
+    }
+    Ok(())
 }
 
 /// A running event source. Dropping it stops it.
 enum Source {
     Probes(Collector),
-    Replay(Replay),
+    Replay(Arc<ReplayControls>),
     None,
 }
 
@@ -101,7 +185,7 @@ async fn run(args: RunArgs) -> Result<()> {
     };
     let (source, table, info) = match &args.replay {
         Some(path) => {
-            let recording = Recording::open(path)?;
+            let recording = open_recording(path)?;
             if !recording.users.is_empty() {
                 users = recording.users.clone().into_iter().collect();
             }
@@ -114,9 +198,10 @@ async fn run(args: RunArgs) -> Result<()> {
             // during the scan is still caught. Its events wait in the channel.
             let collector =
                 Collector::start(move |event| inputs_tx.try_send(Input::Event(event)).is_ok());
-            let snapshot = tokio::task::spawn_blocking(|| procfs::scan(&BootClock::new()))
+            let mut snapshot = tokio::task::spawn_blocking(|| procfs::scan(&BootClock::new()))
                 .await
                 .context("scanning /proc failed")?;
+            snapshot.iter_mut().for_each(redact_snapshot);
             if let Some(path) = &args.record {
                 options.recorder = Some(Recorder::create(path, &snapshot, users.to_map())?);
                 tracing::info!("recording events to {}", path.display());
@@ -145,6 +230,26 @@ async fn run(args: RunArgs) -> Result<()> {
         }
     };
 
+    // History: on disk normally, in memory for replays (so demo events never
+    // mix with real ones).
+    let (store, history_note) = open_store(&args).await;
+    let writer = store.as_ref().map(|store| {
+        let (tx, rx) = mpsc::channel(pipeline::STORE_CHANNEL_CAPACITY);
+        let stats = Arc::new(WriterStats::default());
+        let task = spawn_writer(store.clone(), rx, Arc::clone(&stats));
+        options.store = Some(tx);
+        (task, stats)
+    });
+    let retention = match (&store, &args.replay) {
+        (Some(store), None) => {
+            Some(store.spawn_retention(Retention::default(), RETENTION_INTERVAL))
+        }
+        _ => None,
+    };
+
+    let loader = FileLoader {
+        users: users.clone(),
+    };
     let live = Arc::new(LiveState::new(table, users, info));
     let pipeline = tokio::spawn(pipeline::run(Arc::clone(&live), inputs_rx, options));
 
@@ -154,20 +259,109 @@ async fn run(args: RunArgs) -> Result<()> {
         let _ = shutdown_tx.send(());
     });
 
+    let main = Session {
+        live,
+        store,
+        history_note,
+        replay: match &source {
+            Source::Replay(controls) => Some(Arc::clone(controls) as Arc<dyn ReplayControl>),
+            _ => None,
+        },
+    };
+    let mut services = Services::new(main);
+    services.loader = Some(Arc::new(loader));
+    let auth = Arc::clone(&services.auth);
+
+    let control = match &args.control_socket {
+        Some(path) => {
+            let context = control::ControlContext {
+                auth: Arc::clone(&auth),
+                live: Arc::clone(&services.main.live),
+                store: services.main.store.clone(),
+                port: args.port,
+                allowed_uid: 0,
+            };
+            let path = path.clone();
+            let shutdown = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                if let Err(err) = control::serve(&path, context, shutdown).await {
+                    tracing::error!("control socket failed: {err:#}");
+                }
+            }))
+        }
+        None => None,
+    };
+
     tracing::info!("Obsidian is running at http://localhost:{}", args.port);
-    let served = obsidian_api::serve(listeners, live, shutdown_rx)
+    if args.control_socket.is_none() {
+        // Whoever started this in a terminal already controls it (ADR-0013).
+        println!(
+            "\n  Open Obsidian: {}\n  (The link works once, for 5 minutes. Restart for a new one.)\n",
+            auth.login_link(args.port)
+        );
+    }
+    let served = obsidian_api::serve(listeners, services, shutdown_rx)
         .await
         .context("web server failed");
+    if let Some(control) = control {
+        let _ = control.await;
+    }
 
-    // Stopping the source closes the input channel, which ends the pipeline.
+    // Stopping the source closes the input channel, which ends the pipeline,
+    // which closes the store channel, which ends the writer after a last write.
     tokio::task::spawn_blocking(move || match source {
         Source::Probes(collector) => collector.stop(),
-        Source::Replay(replay) => replay.stop(),
+        Source::Replay(controls) => {
+            controls.replay.request_stop();
+            drop(controls);
+        }
         Source::None => {}
     })
     .await?;
     pipeline.await?;
+    if let Some((task, stats)) = writer {
+        task.await?;
+        tracing::debug!(
+            "saved {} events",
+            stats.written.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+    if let Some(retention) = retention {
+        retention.abort();
+    }
     served
+}
+
+/// Opens the history database. Without it Obsidian still works, just without
+/// history, so a failure is logged rather than fatal.
+async fn open_store(args: &RunArgs) -> (Option<Store>, Option<String>) {
+    let result = if args.replay.is_some() {
+        Store::in_memory().await
+    } else {
+        Store::open(&args.data_dir).await
+    };
+    match result {
+        Ok(store) => {
+            if args.replay.is_none() {
+                tracing::info!("saving history to {}", args.data_dir.display());
+            }
+            (Some(store), None)
+        }
+        Err(err) => {
+            tracing::warn!("{err:#}");
+            tracing::warn!("continuing without history (try sudo, or --data-dir)");
+            (
+                None,
+                Some(
+                    format!("{err:#}")
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+            )
+        }
+    }
 }
 
 fn start_replay(
@@ -176,7 +370,7 @@ fn start_replay(
     speed: Speed,
     looping: bool,
     inputs: mpsc::Sender<Input>,
-) -> Result<(Replay, SourceInfo)> {
+) -> Result<(Arc<ReplayControls>, SourceInfo)> {
     tracing::info!(
         "replaying {} ({} events over {:.0?}, speed {speed:?}{})",
         path.display(),
@@ -185,21 +379,14 @@ fn start_replay(
         if looping { ", looping" } else { "" },
     );
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    let replay = Replay::start(recording, speed, looping, move |item| {
-        let input = match item {
-            ReplayItem::Restart(snapshot) => Input::Reset(snapshot),
-            ReplayItem::Event(event) => Input::Event(event),
-        };
-        // Waits if the pipeline is busy: a recording has no reason to drop events.
-        inputs.blocking_send(input).is_ok()
-    })?;
+    let controls = replay_control::play(recording, speed, looping, name.clone(), inputs)?;
     let info = SourceInfo {
         mode: SourceMode::Replay,
         detail: name,
         probes: Vec::new(),
         dropped: None,
     };
-    Ok((replay, info))
+    Ok((controls, info))
 }
 
 /// Logs and describes which probes are attached.

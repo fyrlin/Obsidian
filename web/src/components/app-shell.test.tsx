@@ -15,6 +15,8 @@ const status = (mode: Status['mode'], detail: string | null = null): Status => (
   eventsTotal: 0,
   running: 0,
   dropped: null,
+  history: { enabled: false, note: null },
+  openedFile: null,
 })
 
 function stubStatus(body: Status) {

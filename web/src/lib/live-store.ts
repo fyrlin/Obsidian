@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Dropped, LiveMessage, Process, Snapshot, Update } from '@/lib/api'
+import type { Dropped, LiveMessage, Process, SignInNotice, Snapshot, Update } from '@/lib/api'
 import { NEW_HIGHLIGHT_MS } from '@/lib/process-tree'
 
 /** How often changes are handed to React, at most. */
@@ -30,6 +30,8 @@ export interface LiveView {
   pending: number
   eventsPerSecond: number | null
   dropped: Dropped | null
+  /** Other browsers that signed in while this one was open, not dismissed yet. */
+  signIns: SignInNotice[]
 }
 
 /** The parts of a browser `WebSocket` the store uses (so tests can fake it). */
@@ -84,6 +86,7 @@ export class LiveStore {
     pending: 0,
     eventsPerSecond: null,
     dropped: null,
+    signIns: [],
   }
 
   constructor(deps: LiveStoreDeps) {
@@ -124,6 +127,11 @@ export class LiveStore {
     if (!paused) this.flush()
   }
 
+  /** Hides the sign-in notices. */
+  dismissSignIns(): void {
+    this.publish({ signIns: [] })
+  }
+
   private open(): void {
     const socket = this.deps.connect()
     this.socket = socket
@@ -160,6 +168,9 @@ export class LiveStore {
         break
       case 'stats':
         this.updateStats(message.eventsTotal, message.dropped)
+        break
+      case 'signIn':
+        this.publish({ signIns: [...this.view.signIns, { at: message.at, userAgent: message.userAgent }] })
         break
       case 'lagged':
         // The server closes the connection next; reconnecting resyncs.

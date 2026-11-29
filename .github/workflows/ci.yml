@@ -50,6 +50,48 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p obsidian-collector --test probes -- --ignored
 
+  service:
+    name: Service (install, sign in, probes in the sandbox, uninstall)
+    runs-on: ubuntu-latest
+    needs: [rust, web]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install eBPF build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libelf-dev zlib1g-dev pkg-config
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: scripts/build.sh
+      - name: Install the service
+        run: sudo ./target/release/obsidian install | tee install.log
+      - name: Sign in with the printed link and check the probes run in the sandbox
+        run: |
+          code=$(grep -o 'login#code=[0-9a-f]*' install.log | cut -d= -f2)
+          curl --fail --silent -c jar -H 'Content-Type: application/json' \
+            -d "{\"code\":\"$code\"}" http://127.0.0.1:7878/api/auth/login
+          curl --fail --silent -b jar http://127.0.0.1:7878/api/status | tee status.json
+          grep '"mode":"live"' status.json
+          # Without a session, the API refuses.
+          test "$(curl --silent -o /dev/null -w '%{http_code}' http://127.0.0.1:7878/api/status)" = 401
+      - run: sudo obsidian status
+      - run: sudo obsidian login | grep 'login#code='
+      - name: Sandbox rating
+        run: systemd-analyze security obsidian.service --no-pager | tail -1
+      - name: Service log (on failure)
+        if: failure()
+        run: sudo journalctl -u obsidian --no-pager | tail -50
+      - name: Uninstall
+        if: always()
+        run: |
+          sudo /usr/local/bin/obsidian uninstall --purge || true
+          test ! -e /etc/systemd/system/obsidian.service
+
   dependencies:
     name: Rust dependencies (cargo-deny)
     runs-on: ubuntu-latest
@@ -96,10 +138,17 @@ jobs:
       - run: scripts/build.sh
       - name: Smoke test the binary
         run: |
-          ./target/release/obsidian run --port 7878 --replay fixtures/demo.jsonl --speed 10x &
+          ./target/release/obsidian run --port 7878 --data-dir "$RUNNER_TEMP/data" \
+            --replay fixtures/demo.jsonl --speed 10x > run.log &
           sleep 2
           curl --fail --silent http://127.0.0.1:7878/api/health
           curl --fail --silent --output /dev/null http://127.0.0.1:7878/
-          curl --fail --silent http://127.0.0.1:7878/api/status | grep '"mode":"replay"'
-          curl --fail --silent http://127.0.0.1:7878/api/processes | grep '"name":"php-fpm"'
+          # `obsidian run` prints a one-time login link; use it like a browser would.
+          code=$(grep -o 'login#code=[0-9a-f]*' run.log | cut -d= -f2)
+          curl --fail --silent -c jar -H 'Content-Type: application/json' \
+            -d "{\"code\":\"$code\"}" http://127.0.0.1:7878/api/auth/login
+          curl --fail --silent -b jar http://127.0.0.1:7878/api/status | grep '"mode":"replay"'
+          curl --fail --silent -b jar http://127.0.0.1:7878/api/processes | grep '"name":"php-fpm"'
+          curl --fail --silent -b jar http://127.0.0.1:7878/api/events | grep '"kind":"exec"'
+          curl --fail --silent -b jar http://127.0.0.1:7878/api/replay | grep '"file":"demo.jsonl"'
           kill %1

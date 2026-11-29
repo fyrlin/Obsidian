@@ -9,7 +9,9 @@ use std::time::Duration;
 use obsidian_api::LiveState;
 use obsidian_collector::replay::Recorder;
 use obsidian_collector::{CollectorStats, StatsSnapshot};
+use obsidian_core::redact::{redact_event, redact_snapshot};
 use obsidian_core::{Change, Process, ProcessTable, RawEvent, SnapshotProcess, Timestamp};
+use obsidian_store::{NewEvent, WriterInput};
 use tokio::sync::mpsc;
 
 /// What an event source sends to the pipeline.
@@ -30,12 +32,21 @@ pub struct Options {
     pub recorder: Option<Recorder>,
     /// The collector's counters, for drop warnings.
     pub stats: Option<Arc<CollectorStats>>,
+    /// Where to send events for the history.
+    pub store: Option<mpsc::Sender<WriterInput>>,
+    /// Events not saved because the writer was behind.
+    pub store_dropped: u64,
 }
 
 /// Capacity of the channel from the collector to the pipeline. When it's
 /// full, new events are dropped and counted rather than slowing the
 /// collector down.
 pub const EVENT_CHANNEL_CAPACITY: usize = 8192;
+
+/// Capacity of the channel from the pipeline to the store writer. When the
+/// disk falls behind, events are dropped from history (and counted) rather
+/// than slowing down the live view.
+pub const STORE_CHANNEL_CAPACITY: usize = 16_384;
 
 /// How often to check whether events were dropped.
 const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -53,13 +64,30 @@ pub async fn run(state: Arc<LiveState>, mut inputs: mpsc::Receiver<Input>, mut o
     loop {
         tokio::select! {
             input = inputs.recv() => match input {
-                Some(Input::Event(event)) => handle(&state, &event, &mut options),
-                Some(Input::Reset(snapshot)) => state.reset(snapshot),
+                Some(Input::Event(mut event)) => {
+                    redact_event(&mut event);
+                    handle(&state, &event, &mut options);
+                }
+                Some(Input::Reset(mut snapshot)) => {
+                    snapshot.iter_mut().for_each(redact_snapshot);
+                    state.reset(snapshot);
+                    // A replay started over: its history starts over too.
+                    if let Some(store) = &options.store {
+                        let _ = store.send(WriterInput::Clear).await;
+                    }
+                }
                 None => break,
             },
             _ = report.tick() => {
                 if let Some(stats) = &options.stats {
                     reported = report_drops(stats.snapshot(), reported);
+                }
+                if options.store_dropped > 0 {
+                    tracing::warn!(
+                        "{} events weren't saved to history because the disk fell behind",
+                        options.store_dropped,
+                    );
+                    options.store_dropped = 0;
                 }
             }
         }
@@ -78,13 +106,35 @@ fn handle(state: &LiveState, event: &RawEvent, options: &mut Options) {
         tracing::error!("couldn't write to the recording, stopping it: {err}");
         options.recorder = None;
     }
-    if let Some(change) = state.apply(event)
+    let change = state.apply(event);
+    if let Some(change) = change
         && options.print_events
     {
         println!(
             "{}",
             state.with_table(|table| describe(table, change, event.time()))
         );
+    }
+    if let Some(store) = &options.store {
+        // The event itself doesn't always say who runs the process or what
+        // program it is (a fork doesn't); the process table knows.
+        let (uid, exe) = change
+            .and_then(|change| {
+                state.with_table(|table| {
+                    table
+                        .get(change.process())
+                        .map(|p| (p.uid, p.exe.as_ref().map(ToString::to_string)))
+                })
+            })
+            .unwrap_or_default();
+        let new = NewEvent {
+            event: event.clone(),
+            uid,
+            exe,
+        };
+        if store.try_send(WriterInput::Event(new)).is_err() {
+            options.store_dropped += 1;
+        }
     }
 }
 

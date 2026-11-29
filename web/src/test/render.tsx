@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render } from '@testing-library/react'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 
-import { LiveProvider } from '@/components/live-provider'
+import { SourceProvider } from '@/components/source-provider'
 import type { LiveStore } from '@/lib/live-store'
 import { routes } from '@/routes'
 
@@ -14,9 +14,9 @@ export function renderApp(path: string, store: LiveStore) {
   const router = createMemoryRouter(routes, { initialEntries: [path] })
   const result = render(
     <QueryClientProvider client={queryClient}>
-      <LiveProvider store={store}>
+      <SourceProvider store={store}>
         <RouterProvider router={router} />
-      </LiveProvider>
+      </SourceProvider>
     </QueryClientProvider>,
   )
   return { ...result, router }

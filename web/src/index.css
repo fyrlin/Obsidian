@@ -95,9 +95,10 @@
   --success: #0f7a4f;
   --success-foreground: #ffffff;
   --warning: #a2520a;
-  --chart-1: #4554d9;
-  --chart-2: #c2620c;
-  --chart-3: #0f8a7a;
+  /* Validated categorical slots 1–3 (colour-blind safe, see the chart guidelines). */
+  --chart-1: #257de0;
+  --chart-2: #f47230;
+  --chart-3: #00b894;
   --chart-4: #7c5cd6;
   --chart-5: #565f6b;
   --sidebar: #f5f6f8;
@@ -134,9 +135,9 @@
     --success: #34d399;
     --success-foreground: #0b0d10;
     --warning: #fdba74;
-    --chart-1: #8b9cff;
-    --chart-2: #fb923c;
-    --chart-3: #5eead4;
+    --chart-1: #338ced;
+    --chart-2: #e76624;
+    --chart-3: #00a888;
     --chart-4: #c4b5fd;
     --chart-5: #a3abb6;
     --sidebar: #0e1014;
@@ -172,9 +173,9 @@
   --success: #34d399;
   --success-foreground: #0b0d10;
   --warning: #fdba74;
-  --chart-1: #8b9cff;
-  --chart-2: #fb923c;
-  --chart-3: #5eead4;
+  --chart-1: #338ced;
+  --chart-2: #e76624;
+  --chart-3: #00a888;
   --chart-4: #c4b5fd;
   --chart-5: #a3abb6;
   --sidebar: #0e1014;

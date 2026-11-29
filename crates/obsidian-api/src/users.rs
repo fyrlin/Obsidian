@@ -45,6 +45,14 @@ impl UserNames {
         self.0.is_empty()
     }
 
+    /// The user ID for a name, if known.
+    pub fn uid_of(&self, name: &str) -> Option<u32> {
+        self.0
+            .iter()
+            .find(|(_, n)| n.as_str() == name)
+            .map(|(&uid, _)| uid)
+    }
+
     /// The name for a user ID, if known.
     pub fn get(&self, uid: u32) -> Option<&str> {
         self.0.get(&uid).map(String::as_str)

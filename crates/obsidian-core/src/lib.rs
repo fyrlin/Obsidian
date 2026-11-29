@@ -12,6 +12,8 @@
 pub mod bytes;
 pub mod event;
 pub mod process;
+pub mod recording;
+pub mod redact;
 
 pub use bytes::ByteString;
 pub use event::{ExecEvent, ExitEvent, ExitStatus, ForkEvent, Pid, RawEvent, Timestamp};

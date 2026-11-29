@@ -56,9 +56,13 @@ fn read_process(
     let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
     let cmdline = fs::read(dir.join("cmdline")).unwrap_or_default();
     let (cmdline, args_truncated) = cap_args(&cmdline);
+    let args = split_args(cmdline);
+    // Reading another user's `exe` link needs CAP_SYS_PTRACE, which the
+    // service doesn't have (ADR-0013). Fall back to an absolute argv[0].
     let exe = fs::read_link(dir.join("exe"))
         .ok()
-        .map(|path| ByteString::new(path.as_os_str().as_bytes()));
+        .map(|path| ByteString::new(path.as_os_str().as_bytes()))
+        .or_else(|| exe_from_args(&args));
     let started_ns = stat.start_ticks.saturating_mul(1_000_000_000) / ticks_per_second.max(1);
 
     Some(SnapshotProcess {
@@ -66,13 +70,21 @@ fn read_process(
         ppid: stat.ppid,
         comm: stat.comm,
         exe,
-        args: split_args(cmdline),
+        args,
         args_truncated,
         uid: status_id(&status, "Uid:"),
         gid: status_id(&status, "Gid:"),
         kernel_thread: stat.flags & PF_KTHREAD != 0,
         started: Some(clock.timestamp(started_ns)),
     })
+}
+
+/// `argv[0]` if it's an absolute path, like `/usr/bin/sshd`. Programs can
+/// set it to anything, so this is a best guess.
+fn exe_from_args(args: &[ByteString]) -> Option<ByteString> {
+    let first = args.first()?.as_bytes();
+    let path = first.split(|&b| b == b' ').next()?;
+    (path.starts_with(b"/") && path.len() > 1).then(|| ByteString::new(path))
 }
 
 /// Caps an argument buffer at the same length the kernel probe uses.
@@ -175,6 +187,27 @@ mod tests {
         let long = vec![b'a'; MAX_ARGS_LEN + 10];
         assert_eq!(cap_args(&long), (&long[..MAX_ARGS_LEN], true));
         assert_eq!(cap_args(b"ls\0"), (&b"ls\0"[..], false));
+    }
+
+    #[test]
+    fn falls_back_to_absolute_argv0() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(|a| ByteString::from(*a))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            exe_from_args(&args(&["/usr/bin/sshd", "-D"])),
+            Some("/usr/bin/sshd".into())
+        );
+        // Some programs rewrite argv[0] into a description.
+        assert_eq!(
+            exe_from_args(&args(&["/usr/sbin/nginx -g daemon off;"])),
+            Some("/usr/sbin/nginx".into())
+        );
+        assert_eq!(exe_from_args(&args(&["sshd: nyx@pts/1"])), None);
+        assert_eq!(exe_from_args(&args(&["-zsh"])), None);
+        assert_eq!(exe_from_args(&[]), None);
     }
 
     #[test]

@@ -5,6 +5,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Link, useParams } from 'react-router'
 
+import { ProcessTimeline } from '@/components/process-timeline'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -115,7 +116,8 @@ function Detail({ process, ancestors, started }: { process: Process; ancestors: 
       <Tabs defaultValue="children">
         <TabsList>
           <TabsTrigger value="children">Children ({started.length})</TabsTrigger>
-          {['Network', 'Files', 'Alerts', 'Timeline'].map((name) => (
+          <TabsTrigger value="timeline">Timeline</TabsTrigger>
+          {['Network', 'Files', 'Alerts'].map((name) => (
             <TabsTrigger key={name} value={name.toLowerCase()} disabled title="Coming in a later version">
               {name}
             </TabsTrigger>
@@ -123,6 +125,9 @@ function Detail({ process, ancestors, started }: { process: Process; ancestors: 
         </TabsList>
         <TabsContent value="children" className="mt-3">
           <ChildList processes={started} />
+        </TabsContent>
+        <TabsContent value="timeline" className="mt-3">
+          <ProcessTimeline process={process} />
         </TabsContent>
       </Tabs>
     </>

@@ -292,6 +292,11 @@ impl LiveState {
         self.events.load(Ordering::Relaxed)
     }
 
+    /// User names.
+    pub fn users(&self) -> &UserNames {
+        &self.users
+    }
+
     /// The event source.
     pub fn source(&self) -> &SourceInfo {
         &self.source

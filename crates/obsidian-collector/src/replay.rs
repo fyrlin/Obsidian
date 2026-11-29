@@ -1,67 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Recording events to a file and playing them back.
+//! Recording events to a file, and playing recordings back.
 //!
-//! A recording is a text file with one JSON object per line ("JSON Lines"):
-//!
-//! ```text
-//! {"type":"header","format":"obsidian-recording","version":1,"recorded_at":…,"users":[…]}
-//! {"type":"snapshot","processes":[…]}      the processes running at the start
-//! {"type":"event","event":{"kind":"fork",…}}
-//! {"type":"event","event":{"kind":"exec",…}}
-//! …
-//! ```
-//!
-//! Playback shifts every timestamp so the recording appears to happen now.
+//! The file format itself is in [`obsidian_core::recording`]. Playback
+//! stamps every event with the time it's played, so a recording appears to
+//! happen now, and can be paused, sped up and moved around while it runs.
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
+use obsidian_core::recording::RecordingWriter;
 use obsidian_core::{RawEvent, SnapshotProcess, Timestamp};
-use serde::{Deserialize, Serialize};
 
-const FORMAT: &str = "obsidian-recording";
-const VERSION: u32 = 1;
+pub use obsidian_core::recording::Recording;
+
 /// How often the recorder writes buffered events to disk.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Line {
-    Header {
-        format: String,
-        version: u32,
-        recorded_at: Timestamp,
-        /// User names of the recording machine, so playback elsewhere shows
-        /// the right names.
-        #[serde(default)]
-        users: Vec<User>,
-    },
-    Snapshot {
-        processes: Vec<SnapshotProcess>,
-    },
-    Event {
-        event: RawEvent,
-    },
+/// Reads a recording file.
+pub fn open_recording(path: &Path) -> anyhow::Result<Recording> {
+    let file = File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
+    Recording::read(BufReader::new(file))
+        .with_context(|| format!("{} is not a valid recording", path.display()))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct User {
-    uid: u32,
-    name: String,
-}
-
-/// Writes events to a recording file.
+/// Writes events to a recording file as they happen.
 pub struct Recorder {
-    out: BufWriter<File>,
+    writer: RecordingWriter<BufWriter<File>>,
     last_flush: Instant,
 }
 
@@ -75,127 +47,28 @@ impl Recorder {
     ) -> anyhow::Result<Self> {
         let file =
             File::create(path).with_context(|| format!("couldn't create {}", path.display()))?;
-        let mut recorder = Self {
-            out: BufWriter::new(file),
+        let now = Timestamp::from(SystemTime::now());
+        let mut writer = RecordingWriter::new(BufWriter::new(file), now, &users, snapshot)?;
+        writer.get_mut().flush()?;
+        Ok(Self {
+            writer,
             last_flush: Instant::now(),
-        };
-        recorder.line(&Line::Header {
-            format: FORMAT.into(),
-            version: VERSION,
-            recorded_at: Timestamp::from(SystemTime::now()),
-            users: users
-                .into_iter()
-                .map(|(uid, name)| User { uid, name })
-                .collect(),
-        })?;
-        recorder.line(&Line::Snapshot {
-            processes: snapshot.to_vec(),
-        })?;
-        recorder.out.flush()?;
-        Ok(recorder)
+        })
     }
 
     /// Appends one event.
     pub fn write(&mut self, event: &RawEvent) -> io::Result<()> {
-        self.line(&Line::Event {
-            event: event.clone(),
-        })?;
+        self.writer.event(event)?;
         if self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.last_flush = Instant::now();
-            self.out.flush()?;
+            self.writer.get_mut().flush()?;
         }
         Ok(())
     }
 
     /// Writes everything still buffered.
-    pub fn finish(mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-
-    fn line(&mut self, line: &Line) -> io::Result<()> {
-        serde_json::to_writer(&mut self.out, line)?;
-        self.out.write_all(b"\n")
-    }
-}
-
-/// A recording loaded into memory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Recording {
-    /// When recording started.
-    pub recorded_at: Timestamp,
-    /// User names of the recording machine.
-    pub users: BTreeMap<u32, String>,
-    /// The processes running at the start.
-    pub snapshot: Vec<SnapshotProcess>,
-    /// The events, in order.
-    pub events: Vec<RawEvent>,
-}
-
-impl Recording {
-    /// Reads a recording file.
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
-        Self::read(BufReader::new(file))
-            .with_context(|| format!("{} is not a valid recording", path.display()))
-    }
-
-    /// Reads a recording from any reader.
-    pub fn read(reader: impl BufRead) -> anyhow::Result<Self> {
-        let mut lines = reader
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.as_ref().map_or(true, |l| !l.trim().is_empty()));
-        let mut parse = |what: &str| -> anyhow::Result<Option<Line>> {
-            let Some((number, line)) = lines.next() else {
-                return Ok(None);
-            };
-            let line = line?;
-            let parsed = serde_json::from_str(&line)
-                .with_context(|| format!("line {}: invalid {what}", number + 1))?;
-            Ok(Some(parsed))
-        };
-
-        let Some(Line::Header {
-            format,
-            version,
-            recorded_at,
-            users,
-        }) = parse("header")?
-        else {
-            bail!("the first line must be the header");
-        };
-        if format != FORMAT {
-            bail!("unknown format {format:?}");
-        }
-        if version != VERSION {
-            bail!("recording format version {version} isn't supported (expected {VERSION})");
-        }
-        let Some(Line::Snapshot {
-            processes: snapshot,
-        }) = parse("snapshot")?
-        else {
-            bail!("the second line must be the snapshot");
-        };
-        let mut events = Vec::new();
-        while let Some(line) = parse("event")? {
-            match line {
-                Line::Event { event } => events.push(event),
-                _ => bail!("only events may follow the snapshot"),
-            }
-        }
-        Ok(Self {
-            recorded_at,
-            users: users.into_iter().map(|u| (u.uid, u.name)).collect(),
-            snapshot,
-            events,
-        })
-    }
-
-    /// The recording's length, from its start to its last event.
-    pub fn duration(&self) -> Duration {
-        self.events.last().map_or(Duration::ZERO, |e| {
-            e.time().duration_since(self.recorded_at)
-        })
+    pub fn finish(self) -> io::Result<()> {
+        self.writer.into_inner().flush()
     }
 }
 
@@ -220,58 +93,190 @@ impl FromStr for Speed {
             .unwrap_or(s)
             .parse()
             .map_err(|_| format!("invalid speed {s:?}"))?;
-        if factor.is_finite() && factor > 0.0 {
-            Ok(Self::Times(factor))
-        } else {
-            Err(format!("speed must be above zero, got {s:?}"))
-        }
+        Self::times(factor)
+            .ok_or_else(|| format!("speed must be between 0.01x and 1000x, got {s:?}"))
+    }
+}
+
+impl Speed {
+    /// A speed factor, if it's sensible.
+    pub fn times(factor: f64) -> Option<Self> {
+        (factor.is_finite() && (0.01..=1000.0).contains(&factor)).then_some(Self::Times(factor))
     }
 }
 
 /// What playback produces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplayItem {
-    /// Replace everything with these processes (playback (re)started).
+    /// Replace everything with these processes (playback started or jumped).
     Restart(Vec<SnapshotProcess>),
     /// The next event.
     Event(RawEvent),
 }
 
+/// Where playback is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplayStatus {
+    /// How far into the recording.
+    pub position: Duration,
+    /// The recording's length.
+    pub duration: Duration,
+    /// Whether it's playing (false when paused or finished).
+    pub playing: bool,
+    /// Playback speed.
+    pub speed: Speed,
+    /// Whether it starts over at the end.
+    pub looping: bool,
+}
+
+struct Control {
+    playing: bool,
+    speed: Speed,
+    looping: bool,
+    seek: Option<Duration>,
+    stop: bool,
+    /// The playback clock: at `anchor_wall`, playback was at `anchor_pos`.
+    anchor_wall: Instant,
+    anchor_pos: Duration,
+}
+
+impl Control {
+    fn position(&self, now: Instant, duration: Duration) -> Duration {
+        let position = match (self.playing, self.speed) {
+            (true, Speed::Times(factor)) => {
+                self.anchor_pos + (now - self.anchor_wall).mul_f64(factor)
+            }
+            _ => self.anchor_pos,
+        };
+        position.min(duration)
+    }
+
+    fn reanchor(&mut self, now: Instant, duration: Duration) {
+        self.anchor_pos = self.position(now, duration);
+        self.anchor_wall = now;
+    }
+}
+
+struct Shared {
+    control: Mutex<Control>,
+    wake: Condvar,
+    duration: Duration,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Control> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Control)) {
+        f(&mut self.lock());
+        self.wake.notify_all();
+    }
+}
+
 /// A recording being played back on its own thread. Dropping it stops
 /// playback.
 pub struct Replay {
-    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Replay {
     /// Starts playing `recording`. Items go to `sink`, which may block (no
-    /// event is ever dropped during playback). Playback ends after one pass,
-    /// or never with `looping`, or when `sink` returns `false`.
+    /// event is ever dropped during playback). Playback stops for good when
+    /// `sink` returns `false`.
     pub fn start<F>(
         recording: Recording,
         speed: Speed,
         looping: bool,
-        mut sink: F,
+        sink: F,
     ) -> anyhow::Result<Self>
     where
         F: FnMut(ReplayItem) -> bool + Send + 'static,
     {
-        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            control: Mutex::new(Control {
+                playing: true,
+                speed,
+                looping,
+                seek: None,
+                stop: false,
+                anchor_wall: Instant::now(),
+                anchor_pos: Duration::ZERO,
+            }),
+            wake: Condvar::new(),
+            duration: recording.duration(),
+        });
         let thread = thread::Builder::new().name("replay".into()).spawn({
-            let stop = Arc::clone(&stop);
-            move || {
-                while !stop.load(Ordering::Relaxed) {
-                    if !play_once(&recording, speed, &stop, &mut sink) || !looping {
-                        break;
-                    }
-                }
-            }
+            let shared = Arc::clone(&shared);
+            move || play(&recording, &shared, sink)
         })?;
         Ok(Self {
-            stop,
+            shared,
             thread: Some(thread),
         })
+    }
+
+    /// Where playback is.
+    pub fn status(&self) -> ReplayStatus {
+        let control = self.shared.lock();
+        ReplayStatus {
+            position: control.position(Instant::now(), self.shared.duration),
+            duration: self.shared.duration,
+            playing: control.playing,
+            speed: control.speed,
+            looping: control.looping,
+        }
+    }
+
+    /// Resumes playback (from the start, if it had finished).
+    pub fn play(&self) {
+        let duration = self.shared.duration;
+        self.shared.update(|c| {
+            if !c.playing {
+                c.playing = true;
+                c.anchor_wall = Instant::now();
+                if c.anchor_pos >= duration {
+                    c.seek = Some(Duration::ZERO);
+                }
+            }
+        });
+    }
+
+    /// Pauses playback.
+    pub fn pause(&self) {
+        let duration = self.shared.duration;
+        self.shared.update(|c| {
+            c.reanchor(Instant::now(), duration);
+            c.playing = false;
+        });
+    }
+
+    /// Changes the speed, keeping the current position.
+    pub fn set_speed(&self, speed: Speed) {
+        let duration = self.shared.duration;
+        self.shared.update(|c| {
+            c.reanchor(Instant::now(), duration);
+            c.speed = speed;
+        });
+    }
+
+    /// Turns looping on or off.
+    pub fn set_looping(&self, looping: bool) {
+        self.shared.update(|c| c.looping = looping);
+    }
+
+    /// Jumps to a point in the recording. Everything before it is replayed
+    /// instantly, so the process tree is exactly as it was at that point.
+    pub fn seek(&self, position: Duration) {
+        let position = position.min(self.shared.duration);
+        self.shared.update(|c| c.seek = Some(position));
+    }
+
+    /// Asks playback to stop, without waiting for it. Dropping the replay
+    /// waits for the thread to finish.
+    pub fn request_stop(&self) {
+        self.shared.update(|c| c.stop = true);
     }
 
     /// Stops playback.
@@ -280,7 +285,7 @@ impl Replay {
     }
 
     fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.update(|c| c.stop = true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -293,74 +298,151 @@ impl Drop for Replay {
     }
 }
 
-/// Plays the recording once. Returns `false` if playback should end.
-fn play_once<F>(recording: &Recording, speed: Speed, stop: &AtomicBool, sink: &mut F) -> bool
+/// How far into the recording an event happened.
+fn offset(recording: &Recording, event: &RawEvent) -> Duration {
+    event.time().duration_since(recording.recorded_at)
+}
+
+/// Re-stamps an event to `time`, keeping an exit's run time.
+fn stamped(event: &RawEvent, time: Timestamp) -> RawEvent {
+    let mut event = event.clone();
+    match &mut event {
+        RawEvent::Fork(e) => e.time = time,
+        RawEvent::Exec(e) => e.time = time,
+        RawEvent::Exit(e) => {
+            let ran = e.time.duration_since(e.started);
+            e.time = time;
+            e.started = before(time, ran);
+        }
+    }
+    event
+}
+
+/// `t` moved back by `ago`.
+fn before(t: Timestamp, ago: Duration) -> Timestamp {
+    Timestamp::from_nanos(t.as_nanos().saturating_sub(ago.as_nanos() as u64))
+}
+
+/// What the playback thread should do after waiting.
+enum Next {
+    Continue,
+    Restart(Duration),
+    Stop,
+}
+
+/// The playback thread.
+fn play<F>(recording: &Recording, shared: &Shared, mut sink: F)
 where
     F: FnMut(ReplayItem) -> bool,
 {
-    let started = Instant::now();
-    let now = Timestamp::from(SystemTime::now());
-    let shift = |t: Timestamp| shift_time(t, recording.recorded_at, now, speed);
-
-    let snapshot = recording
-        .snapshot
-        .iter()
-        .cloned()
-        .map(|mut p| {
-            // Running processes keep their real age: shift without scaling.
-            p.started = p
-                .started
-                .map(|t| shift_time(t, recording.recorded_at, now, Speed::Times(1.0)));
-            p
-        })
-        .collect();
-    if !sink(ReplayItem::Restart(snapshot)) {
-        return false;
-    }
-
-    for event in &recording.events {
-        let offset = shift(event.time()).duration_since(now);
-        if !wait_until(started + offset, stop) {
-            return false;
+    let duration = shared.duration;
+    let mut start = Duration::ZERO;
+    'pass: loop {
+        // Begin at `start`: the snapshot, then everything before `start` at once,
+        // stamped as if it happened at real speed up to now.
+        let now = Timestamp::from(SystemTime::now());
+        let snapshot = recording
+            .snapshot
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                p.started = p
+                    .started
+                    .map(|t| before(now, start + recording.recorded_at.duration_since(t)));
+                p
+            })
+            .collect();
+        if !sink(ReplayItem::Restart(snapshot)) {
+            return;
         }
-        let mut event = event.clone();
-        match &mut event {
-            RawEvent::Fork(e) => e.time = shift(e.time),
-            RawEvent::Exec(e) => e.time = shift(e.time),
-            RawEvent::Exit(e) => {
-                e.time = shift(e.time);
-                e.started = shift(e.started);
+        let first_due = recording
+            .events
+            .partition_point(|e| offset(recording, e) < start);
+        for event in &recording.events[..first_due] {
+            let ago = start - offset(recording, event);
+            if !sink(ReplayItem::Event(stamped(event, before(now, ago)))) {
+                return;
             }
         }
-        if !sink(ReplayItem::Event(event)) {
-            return false;
+        shared.update(|c| {
+            c.anchor_pos = start;
+            c.anchor_wall = Instant::now();
+        });
+
+        for event in &recording.events[first_due..] {
+            match wait_for(shared, offset(recording, event)) {
+                Next::Continue => {}
+                Next::Restart(position) => {
+                    start = position;
+                    continue 'pass;
+                }
+                Next::Stop => return,
+            }
+            if !sink(ReplayItem::Event(stamped(
+                event,
+                Timestamp::from(SystemTime::now()),
+            ))) {
+                return;
+            }
+            let mut control = shared.lock();
+            if control.speed == Speed::Max {
+                control.anchor_pos = offset(recording, event);
+                control.anchor_wall = Instant::now();
+            }
+        }
+
+        // The end: loop, or wait for the user to play again or jump somewhere.
+        let mut control = shared.lock();
+        control.anchor_pos = duration;
+        control.anchor_wall = Instant::now();
+        if control.looping {
+            start = Duration::ZERO;
+            continue;
+        }
+        control.playing = false;
+        loop {
+            if control.stop {
+                return;
+            }
+            if let Some(position) = control.seek.take() {
+                start = position;
+                continue 'pass;
+            }
+            control = shared.wake.wait(control).unwrap_or_else(|e| e.into_inner());
         }
     }
-    true
 }
 
-/// Moves `t` from the recording's timeline onto one starting at `now`.
-fn shift_time(t: Timestamp, recorded_at: Timestamp, now: Timestamp, speed: Speed) -> Timestamp {
-    let offset = t.as_nanos() as i128 - recorded_at.as_nanos() as i128;
-    let scaled = match speed {
-        Speed::Times(factor) => (offset as f64 / factor) as i128,
-        Speed::Max => 0,
-    };
-    Timestamp::from_nanos((now.as_nanos() as i128 + scaled).max(0) as u64)
-}
-
-/// Sleeps until `deadline`, waking regularly to check `stop`. Returns
-/// `false` if stopped.
-fn wait_until(deadline: Instant, stop: &AtomicBool) -> bool {
+/// Waits until the event at `offset` is due, following pause, speed and seek
+/// changes along the way.
+fn wait_for(shared: &Shared, offset: Duration) -> Next {
+    let mut control = shared.lock();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return false;
+        if control.stop {
+            return Next::Stop;
         }
+        if let Some(position) = control.seek.take() {
+            return Next::Restart(position);
+        }
+        if !control.playing {
+            control = shared.wake.wait(control).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let due = match control.speed {
+            Speed::Max => return Next::Continue,
+            Speed::Times(factor) => {
+                control.anchor_wall + offset.saturating_sub(control.anchor_pos).div_f64(factor)
+            }
+        };
         let now = Instant::now();
-        if now >= deadline {
-            return true;
+        if now >= due {
+            return Next::Continue;
         }
-        thread::sleep((deadline - now).min(Duration::from_millis(100)));
+        control = shared
+            .wake
+            .wait_timeout(control, due - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -373,81 +455,81 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_700_000_000_000_000_000;
+    const MS: u64 = 1_000_000;
 
-    fn sample() -> (Vec<SnapshotProcess>, Vec<RawEvent>) {
-        let snapshot = vec![SnapshotProcess {
-            pid: 1,
-            comm: "systemd".into(),
-            started: Some(Timestamp::from_nanos(T0 - 60_000_000_000)),
-            ..Default::default()
-        }];
-        let events = vec![
-            RawEvent::Fork(ForkEvent {
-                time: Timestamp::from_nanos(T0 + 10_000_000),
-                pid: 5,
-                ppid: 1,
+    fn fork(ms: u64, pid: u32) -> RawEvent {
+        RawEvent::Fork(ForkEvent {
+            time: Timestamp::from_nanos(T0 + ms * MS),
+            pid,
+            ppid: 1,
+            comm: "sh".into(),
+            kernel_thread: false,
+            cgroup_id: 0,
+        })
+    }
+
+    fn sample() -> Recording {
+        Recording {
+            recorded_at: Timestamp::from_nanos(T0),
+            users: BTreeMap::new(),
+            snapshot: vec![SnapshotProcess {
+                pid: 1,
                 comm: "systemd".into(),
-                kernel_thread: false,
-                cgroup_id: 0,
-            }),
-            RawEvent::Exit(ExitEvent {
-                time: Timestamp::from_nanos(T0 + 30_000_000),
-                pid: 5,
-                ppid: 1,
-                status: ExitStatus::Code(0),
-                started: Timestamp::from_nanos(T0 + 10_000_000),
-                comm: "true".into(),
-            }),
-        ];
-        (snapshot, events)
-    }
-
-    fn write_sample(path: &Path) -> Recording {
-        let (snapshot, events) = sample();
-        let users = BTreeMap::from([(1000, "nyx".to_owned())]);
-        let mut recorder = Recorder::create(path, &snapshot, users).unwrap();
-        for event in &events {
-            recorder.write(event).unwrap();
+                started: Some(Timestamp::from_nanos(T0 - 60_000 * MS)),
+                ..Default::default()
+            }],
+            events: vec![
+                fork(10, 5),
+                RawEvent::Exit(ExitEvent {
+                    time: Timestamp::from_nanos(T0 + 30 * MS),
+                    pid: 5,
+                    ppid: 1,
+                    status: ExitStatus::Code(0),
+                    started: Timestamp::from_nanos(T0 + 10 * MS),
+                    comm: "true".into(),
+                }),
+            ],
         }
-        recorder.finish().unwrap();
-        Recording::open(path).unwrap()
     }
 
-    #[test]
-    fn recording_round_trips() {
-        let dir = std::env::temp_dir().join(format!("obsidian-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("round-trip.jsonl");
-        let recording = write_sample(&path);
-        let (snapshot, events) = sample();
-        assert_eq!(recording.snapshot, snapshot);
-        assert_eq!(recording.events, events);
-        assert_eq!(recording.users[&1000], "nyx");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn rejects_other_files() {
-        let read = |text: &str| Recording::read(text.as_bytes()).unwrap_err().to_string();
-        assert!(read("").contains("header"));
-        assert!(read("hello").contains("invalid header"));
-        assert!(
-            read(r#"{"type":"header","format":"other","version":1,"recorded_at":0}"#)
-                .contains("unknown format")
-        );
-        assert!(
-            read(r#"{"type":"header","format":"obsidian-recording","version":9,"recorded_at":0}"#)
-                .contains("version 9")
-        );
+    fn pids(items: &[ReplayItem]) -> Vec<Option<u32>> {
+        items
+            .iter()
+            .map(|i| match i {
+                ReplayItem::Restart(_) => None,
+                ReplayItem::Event(e) => Some(e.pid()),
+            })
+            .collect()
     }
 
     #[test]
     fn demo_fixture_is_a_valid_recording() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo.jsonl");
-        let recording = Recording::open(&path).unwrap();
+        let recording = open_recording(&path).unwrap();
         assert!(recording.snapshot.len() > 20);
         assert!(recording.events.len() > 50);
         assert!(recording.events.is_sorted_by_key(RawEvent::time));
+    }
+
+    #[test]
+    fn recorder_writes_a_readable_file() {
+        let dir = std::env::temp_dir().join(format!("obsidian-recorder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.jsonl");
+        let mut recorder = Recorder::create(
+            &path,
+            &sample().snapshot,
+            BTreeMap::from([(0, "root".into())]),
+        )
+        .unwrap();
+        for event in &sample().events {
+            recorder.write(event).unwrap();
+        }
+        recorder.finish().unwrap();
+        let read = open_recording(&path).unwrap();
+        assert_eq!(read.events, sample().events);
+        assert_eq!(read.users[&0], "root");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -461,17 +543,10 @@ mod tests {
     }
 
     #[test]
-    fn playback_shifts_times_to_now_and_keeps_spacing() {
-        let (snapshot, events) = sample();
-        let recording = Recording {
-            recorded_at: Timestamp::from_nanos(T0),
-            users: BTreeMap::new(),
-            snapshot,
-            events,
-        };
+    fn plays_in_real_time_stamped_with_now() {
         let (tx, rx) = mpsc::channel();
-        let before = Timestamp::from(SystemTime::now());
-        let replay = Replay::start(recording, Speed::Times(1.0), false, move |item| {
+        let before_start = Timestamp::from(SystemTime::now());
+        let replay = Replay::start(sample(), Speed::Times(1.0), false, move |item| {
             tx.send(item).is_ok()
         })
         .unwrap();
@@ -481,30 +556,31 @@ mod tests {
         let ReplayItem::Restart(snapshot) = &items[0] else {
             panic!("starts with the snapshot")
         };
-        let started = snapshot[0].started.unwrap();
         // systemd had been running for a minute when recording started.
-        assert!(before.duration_since(started) >= Duration::from_secs(59));
+        assert!(
+            before_start.duration_since(snapshot[0].started.unwrap()) >= Duration::from_secs(59)
+        );
         let (ReplayItem::Event(fork), ReplayItem::Event(exit)) = (&items[1], &items[2]) else {
             panic!()
         };
-        assert!(fork.time() >= before);
+        assert!(fork.time() >= before_start);
+        let gap = exit.time().duration_since(fork.time());
+        assert!(
+            gap >= Duration::from_millis(15) && gap < Duration::from_millis(100),
+            "{gap:?}"
+        );
+        let RawEvent::Exit(exit) = exit else { panic!() };
         assert_eq!(
-            exit.time().duration_since(fork.time()),
-            Duration::from_millis(20)
+            exit.time.duration_since(exit.started),
+            Duration::from_millis(20),
+            "run time is kept"
         );
     }
 
     #[test]
-    fn looping_restarts_and_stop_ends_it() {
-        let (snapshot, events) = sample();
-        let recording = Recording {
-            recorded_at: Timestamp::from_nanos(T0),
-            users: BTreeMap::new(),
-            snapshot,
-            events,
-        };
+    fn looping_restarts() {
         let (tx, rx) = mpsc::channel();
-        let replay = Replay::start(recording, Speed::Max, true, move |item| {
+        let replay = Replay::start(sample(), Speed::Max, true, move |item| {
             tx.send(item).is_ok()
         })
         .unwrap();
@@ -514,6 +590,46 @@ mod tests {
             .filter(|i| matches!(i, ReplayItem::Restart(_)))
             .count();
         assert_eq!(restarts, 3);
+        replay.stop();
+    }
+
+    #[test]
+    fn pause_seek_and_finish() {
+        let (tx, rx) = mpsc::channel();
+        let mut slow = sample();
+        // Make the second event far away, so playback is waiting for it.
+        if let RawEvent::Exit(e) = &mut slow.events[1] {
+            e.time = Timestamp::from_nanos(T0 + 60_000 * MS);
+        }
+        let replay = Replay::start(slow, Speed::Times(1.0), false, move |item| {
+            tx.send(item).is_ok()
+        })
+        .unwrap();
+        let first: Vec<_> = rx.iter().take(2).collect();
+        assert_eq!(pids(&first), [None, Some(5)]);
+
+        replay.pause();
+        let paused = replay.status();
+        assert!(!paused.playing);
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            replay.status().position,
+            paused.position,
+            "the clock stops while paused"
+        );
+
+        // Jump past the exit: the tree is rebuilt up to that point at once.
+        replay.seek(Duration::from_secs(60));
+        replay.set_speed(Speed::Max);
+        replay.play();
+        let jumped: Vec<_> = rx.iter().take(3).collect();
+        assert_eq!(pids(&jumped), [None, Some(5), Some(5)]);
+
+        // At the end it stops and reports the full length.
+        thread::sleep(Duration::from_millis(50));
+        let done = replay.status();
+        assert!(!done.playing);
+        assert_eq!(done.position, done.duration);
         replay.stop();
     }
 }
